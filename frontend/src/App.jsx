@@ -1,306 +1,303 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import axios from "axios";
+import ReactMarkdown from "react-markdown";
+import "./App.css";
+
+// Backend URL. Override with VITE_API_BASE in frontend/.env.local for local testing.
+const API_BASE =
+  import.meta.env.VITE_API_BASE ||
+  "https://chatbot-service-874596362722.northamerica-northeast1.run.app";
+
+const ACCEPTED_TYPES = ".pdf,.txt,.md";
+
+const SUGGESTED_QUESTIONS = [
+  "How does Cloud Run decide when to add more instances?",
+  "How do I give a Cloud Run service access to a secret?",
+  "What's the difference between a Cloud Run service and a job?",
+];
+
+// "scaling.txt (chunk 2)" -> { file: "scaling.txt", chunk: "2" }
+function parseSource(source) {
+  const match = /^(.*) \(chunk (\d+)\)$/.exec(source);
+  return match ? { file: match[1], chunk: match[2] } : { file: source, chunk: null };
+}
+
+// The backend returns one entry per retrieved chunk, often several from the same
+// file. Group them so each file is cited once with its chunk numbers.
+function groupSources(sources = []) {
+  const byFile = new Map();
+  for (const source of sources) {
+    const { file, chunk } = parseSource(source);
+    if (!byFile.has(file)) byFile.set(file, []);
+    if (chunk !== null && !byFile.get(file).includes(chunk)) byFile.get(file).push(chunk);
+  }
+  return [...byFile].map(([file, chunks]) => ({
+    file,
+    chunks: chunks.sort((a, b) => a - b),
+  }));
+}
+
+function errorMessage(err, fallback) {
+  if (err.response?.data?.detail) return String(err.response.data.detail);
+  if (err.code === "ERR_NETWORK") return "Couldn't reach the server. Check your connection and try again.";
+  return fallback;
+}
 
 export default function App() {
-  const [file, setFile] = useState(null);
-  const [selectedFileName, setSelectedFileName] = useState("");
-  const [uploadResult, setUploadResult] = useState("");
+  const [messages, setMessages] = useState([]);
   const [question, setQuestion] = useState("");
-  const [response, setResponse] = useState("");
-  const [sources, setSources] = useState([]);
-  const [uploading, setUploading] = useState(false);
   const [thinking, setThinking] = useState(false);
 
-  // Backend URL. Override with VITE_API_BASE in frontend/.env for local testing.
-  const API_BASE =
-    import.meta.env.VITE_API_BASE ||
-    "https://chatbot-service-874596362722.northamerica-northeast1.run.app";
+  const [uploads, setUploads] = useState([]);
+  const [dragging, setDragging] = useState(false);
 
-  async function uploadFile() {
-    if (!file) {
-      alert("Please select a file first");
-      return;
-    }
+  const threadEndRef = useRef(null);
+  const inputRef = useRef(null);
+  const fileInputRef = useRef(null);
 
-    const formData = new FormData();
-    formData.append("file", file);
+  useEffect(() => {
+    threadEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages, thinking]);
 
-    try {
-      setUploading(true);
-      setUploadResult("");
+  async function ask(text) {
+    const q = text.trim();
+    if (!q || thinking) return;
 
-      const res = await axios.post(`${API_BASE}/ingest`, formData);
-
-      setUploadResult(
-        res.data?.stats?.message ||
-          res.data?.message ||
-          "Document uploaded successfully."
-      );
-    } catch (err) {
-      console.error("UPLOAD ERROR:", err);
-
-      setUploadResult(
-        err.response?.data?.detail ||
-          err.message ||
-          "Upload failed"
-      );
-    } finally {
-      setUploading(false);
-    }
-  }
-
-  async function askQuestion() {
-    if (!question) return;
+    setQuestion("");
+    setMessages((prev) => [...prev, { role: "user", text: q }]);
+    setThinking(true);
 
     try {
-      setThinking(true);
-      setResponse("");
-      setSources([]);
+      const res = await axios.post(`${API_BASE}/chat`, { message: q });
+      const data = res.data || {};
 
-      const res = await axios.post(`${API_BASE}/chat`, {
-        message: question,
-      });
-
-      console.log("CHAT RESPONSE:", res.data);
-
-      setResponse(
-        res.data?.response ||
-          res.data?.answer ||
-          res.data?.message ||
-          JSON.stringify(res.data, null, 2)
-      );
-      setSources(res.data?.sources || []);
+      // The backend reports failures with a 200 status and an "error" field.
+      if (data.error) {
+        setMessages((prev) => [
+          ...prev,
+          { role: "assistant", error: "The answer couldn't be generated. Try asking again." },
+        ]);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          { role: "assistant", text: data.response || "", sources: groupSources(data.sources) },
+        ]);
+      }
     } catch (err) {
-      console.error("CHAT ERROR:", err);
-
-      setResponse(
-        err.response?.data?.detail ||
-          err.message ||
-          "Request failed"
-      );
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", error: errorMessage(err, "The question couldn't be sent. Try again.") },
+      ]);
     } finally {
       setThinking(false);
+      inputRef.current?.focus();
     }
   }
 
+  async function upload(file) {
+    if (!file) return;
+    const id = `${file.name}-${Date.now()}`;
+    setUploads((prev) => [{ id, name: file.name, status: "uploading" }, ...prev]);
+
+    const update = (patch) =>
+      setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, ...patch } : u)));
+
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await axios.post(`${API_BASE}/ingest`, formData);
+      const data = res.data || {};
+
+      if (data.status === "error") {
+        const noText = /extract text/i.test(data.message || "");
+        update({
+          status: "error",
+          detail: noText
+            ? "No text found. Scanned PDFs and images aren't supported."
+            : "This file couldn't be added. Try a PDF, TXT or Markdown file.",
+        });
+        return;
+      }
+
+      const added = data.stats?.new_chunks_added;
+      update({
+        status: "ready",
+        detail:
+          added === 0
+            ? "Already added, no changes"
+            : added
+            ? `Added ${added} passage${added === 1 ? "" : "s"}`
+            : "Added",
+      });
+    } catch (err) {
+      update({ status: "error", detail: errorMessage(err, "Upload failed. Try again.") });
+    }
+  }
+
+  function onFilesChosen(fileList) {
+    [...fileList].forEach(upload);
+  }
+
+  function onKeyDown(e) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      ask(question);
+    }
+  }
+
+  const empty = messages.length === 0;
+
   return (
-    <div
-      style={{
-        minHeight: "100vh",
-        background:
-          "linear-gradient(to bottom right, #0f172a, #111827, #1e293b)",
-        color: "white",
-        padding: "40px",
-        fontFamily: "Arial, sans-serif",
-      }}
-    >
-      <div
-        style={{
-          maxWidth: "950px",
-          margin: "0 auto",
+    <div className="app">
+      <aside
+        className={`library${dragging ? " library--dragging" : ""}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          onFilesChosen(e.dataTransfer.files);
         }}
       >
-        {/* Header */}
-        <div
-          style={{
-            textAlign: "center",
-            marginBottom: "40px",
-          }}
-        >
-          <h1
-            style={{
-              fontSize: "48px",
-              marginBottom: "10px",
-            }}
-          >
-            RAG Chatbot
-          </h1>
-
-          <p
-            style={{
-              color: "#cbd5e1",
-              fontSize: "18px",
-            }}
-          >
-            Upload documents and chat with your knowledge base
-          </p>
+        <div className="brand">
+          <span className="brand__mark" aria-hidden="true" />
+          <span className="brand__name">Ask the docs</span>
         </div>
 
-        {/* Upload Section */}
-        <div
-          style={{
-            background: "#1e293b",
-            padding: "30px",
-            borderRadius: "20px",
-            marginBottom: "30px",
-            boxShadow: "0 10px 30px rgba(0,0,0,0.3)",
+        <h2 className="library__title">Knowledge base</h2>
+
+        <ul className="shelf">
+          <li className="shelf__item">
+            <span className="shelf__name">Google Cloud Run documentation</span>
+            <span className="shelf__detail">Preloaded</span>
+          </li>
+          {uploads.map((u) => (
+            <li key={u.id} className={`shelf__item shelf__item--${u.status}`}>
+              <span className="shelf__name">{u.name}</span>
+              <span className="shelf__detail" role={u.status === "error" ? "alert" : undefined}>
+                {u.status === "uploading" ? "Reading and indexing…" : u.detail}
+              </span>
+            </li>
+          ))}
+        </ul>
+
+        <button type="button" className="dropzone" onClick={() => fileInputRef.current?.click()}>
+          <span className="dropzone__title">Add a document</span>
+          <span className="dropzone__hint">Drop a PDF, TXT or Markdown file here, or click to choose one</span>
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={ACCEPTED_TYPES}
+          multiple
+          hidden
+          onChange={(e) => {
+            onFilesChosen(e.target.files);
+            e.target.value = "";
+          }}
+        />
+
+        <p className="library__note">
+          Answers only use what's in the knowledge base, and every answer lists the documents it came from.
+        </p>
+      </aside>
+
+      <main className="desk">
+        <div className="thread" aria-live="polite">
+          {empty ? (
+            <section className="welcome">
+              <h1 className="welcome__title">Ask the docs.</h1>
+              <p className="welcome__lede">
+                Ask a question about Google Cloud Run, or add your own document and ask about that.
+                Every answer is drawn from the documents and shows where it came from.
+              </p>
+              <div className="suggestions">
+                {SUGGESTED_QUESTIONS.map((q) => (
+                  <button key={q} type="button" className="suggestion" onClick={() => ask(q)}>
+                    {q}
+                  </button>
+                ))}
+              </div>
+            </section>
+          ) : (
+            messages.map((m, i) =>
+              m.role === "user" ? (
+                <p key={i} className="question">
+                  {m.text}
+                </p>
+              ) : (
+                <article key={i} className={`answer${m.error ? " answer--error" : ""}`}>
+                  {m.error ? (
+                    <p>{m.error}</p>
+                  ) : (
+                    <>
+                      <div className="answer__body">
+                        <ReactMarkdown>{m.text}</ReactMarkdown>
+                      </div>
+                      {m.sources?.length > 0 && (
+                        <div className="sources">
+                          <h3 className="sources__title">Sources</h3>
+                          <ul className="sources__list">
+                            {m.sources.map((s) => (
+                              <li key={s.file} className="source">
+                                <mark className="source__file">{s.file}</mark>
+                                {s.chunks.length > 0 && (
+                                  <span className="source__chunks">
+                                    {s.chunks.length === 1 ? "passage " : "passages "}
+                                    {s.chunks.join(", ")}
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </article>
+              )
+            )
+          )}
+
+          {thinking && (
+            <div className="searching" role="status">
+              <span className="searching__track" aria-hidden="true">
+                <span className="searching__bar" />
+              </span>
+              Searching the documents…
+            </div>
+          )}
+          <div ref={threadEndRef} />
+        </div>
+
+        <form
+          className="composer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            ask(question);
           }}
         >
-          <h2 style={{ marginBottom: "20px" }}>
-            Upload Document
-          </h2>
-
-          <input
-            type="file"
-            onChange={(e) => {
-              const selected = e.target.files[0];
-
-              setFile(selected);
-              setSelectedFileName(selected?.name || "");
-
-              // allows re-uploading same file
-              e.target.value = null;
-            }}
-            style={{
-              marginBottom: "15px",
-              color: "white",
-            }}
+          <label htmlFor="question" className="visually-hidden">
+            Your question
+          </label>
+          <textarea
+            id="question"
+            ref={inputRef}
+            className="composer__input"
+            rows={1}
+            value={question}
+            onChange={(e) => setQuestion(e.target.value)}
+            onKeyDown={onKeyDown}
+            placeholder="Ask a question"
           />
-
-          {selectedFileName && (
-            <div
-              style={{
-                marginBottom: "20px",
-                color: "#94a3b8",
-              }}
-            >
-              Selected: <strong>{selectedFileName}</strong>
-            </div>
-          )}
-
-          <button
-            onClick={uploadFile}
-            disabled={uploading}
-            style={{
-              background: uploading
-                ? "#475569"
-                : "linear-gradient(to right, #3b82f6, #2563eb)",
-              color: "white",
-              border: "none",
-              padding: "12px 22px",
-              borderRadius: "10px",
-              fontSize: "16px",
-              fontWeight: "bold",
-              cursor: "pointer",
-            }}
-          >
-            {uploading ? "Uploading..." : "Upload"}
+          <button type="submit" className="composer__send" disabled={!question.trim() || thinking}>
+            Ask
           </button>
-
-          {uploadResult && (
-            <div
-              style={{
-                marginTop: "20px",
-                background: "#0f172a",
-                padding: "16px",
-                borderRadius: "10px",
-                color: "#e2e8f0",
-                border: "1px solid #334155",
-              }}
-            >
-              {uploadResult}
-            </div>
-          )}
-        </div>
-
-        {/* Chat Section */}
-        <div
-          style={{
-            background: "#1e293b",
-            padding: "30px",
-            borderRadius: "20px",
-            boxShadow: "0 10px 30px rgba(0,0,0,0.3)",
-          }}
-        >
-          <h2 style={{ marginBottom: "20px" }}>
-            Ask Questions
-          </h2>
-
-          <div
-            style={{
-              display: "flex",
-              gap: "12px",
-            }}
-          >
-            <input
-              type="text"
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !thinking) askQuestion();
-              }}
-              placeholder="Ask something about your documents..."
-              style={{
-                flex: 1,
-                padding: "14px",
-                borderRadius: "10px",
-                border: "1px solid #334155",
-                background: "#0f172a",
-                color: "white",
-                fontSize: "16px",
-                outline: "none",
-              }}
-            />
-
-            <button
-              onClick={askQuestion}
-              disabled={thinking}
-              style={{
-                background: thinking
-                  ? "#475569"
-                  : "linear-gradient(to right, #22c55e, #16a34a)",
-                color: "white",
-                border: "none",
-                padding: "14px 24px",
-                borderRadius: "10px",
-                fontSize: "16px",
-                fontWeight: "bold",
-                cursor: "pointer",
-              }}
-            >
-              {thinking ? "Thinking..." : "Ask"}
-            </button>
-          </div>
-
-          {response && (
-            <div
-              style={{
-                marginTop: "25px",
-                background: "#0f172a",
-                padding: "24px",
-                borderRadius: "12px",
-                border: "1px solid #334155",
-                lineHeight: "1.8",
-                color: "#f1f5f9",
-                whiteSpace: "pre-wrap",
-                fontSize: "16px",
-              }}
-            >
-              {response}
-
-              {sources.length > 0 && (
-                <div
-                  style={{
-                    marginTop: "18px",
-                    paddingTop: "14px",
-                    borderTop: "1px solid #334155",
-                    fontSize: "14px",
-                    color: "#94a3b8",
-                    whiteSpace: "normal",
-                  }}
-                >
-                  <strong style={{ color: "#cbd5e1" }}>Sources</strong>
-                  <ul style={{ margin: "8px 0 0", paddingLeft: "20px" }}>
-                    {sources.map((source, i) => (
-                      <li key={i}>{source}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+        </form>
+      </main>
     </div>
   );
 }
