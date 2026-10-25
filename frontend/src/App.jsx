@@ -7,10 +7,14 @@ export default function App() {
   const [uploadResult, setUploadResult] = useState("");
   const [question, setQuestion] = useState("");
   const [response, setResponse] = useState("");
+  const [sources, setSources] = useState([]);
   const [uploading, setUploading] = useState(false);
   const [thinking, setThinking] = useState(false);
 
-  const API_BASE = "https://chatbot-service-874596362722.northamerica-northeast1.run.app";
+  // Backend URL. Override with VITE_API_BASE in frontend/.env for local testing.
+  const API_BASE =
+    import.meta.env.VITE_API_BASE ||
+    "https://chatbot-service-874596362722.northamerica-northeast1.run.app";
 
   async function uploadFile() {
     if (!file) {
@@ -51,6 +55,7 @@ export default function App() {
     try {
       setThinking(true);
       setResponse("");
+      setSources([]);
 
       const res = await axios.post(`${API_BASE}/chat`, {
         message: question,
@@ -64,6 +69,7 @@ export default function App() {
           res.data?.message ||
           JSON.stringify(res.data, null, 2)
       );
+      setSources(res.data?.sources || []);
     } catch (err) {
       console.error("CHAT ERROR:", err);
 
@@ -220,6 +226,9 @@ export default function App() {
               type="text"
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !thinking) askQuestion();
+              }}
               placeholder="Ask something about your documents..."
               style={{
                 flex: 1,
@@ -268,6 +277,26 @@ export default function App() {
               }}
             >
               {response}
+
+              {sources.length > 0 && (
+                <div
+                  style={{
+                    marginTop: "18px",
+                    paddingTop: "14px",
+                    borderTop: "1px solid #334155",
+                    fontSize: "14px",
+                    color: "#94a3b8",
+                    whiteSpace: "normal",
+                  }}
+                >
+                  <strong style={{ color: "#cbd5e1" }}>Sources</strong>
+                  <ul style={{ margin: "8px 0 0", paddingLeft: "20px" }}>
+                    {sources.map((source, i) => (
+                      <li key={i}>{source}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
         </div>

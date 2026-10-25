@@ -109,3 +109,10 @@ code {
   padding: 4px 8px;
   background: var(--code-bg);
 }
+
+/* The app always uses a dark background, so keep headings light in both
+   light and dark mode (the Vite starter styles made them near-black in light mode). */
+h1,
+h2 {
+  color: #f8fafc;
+}
