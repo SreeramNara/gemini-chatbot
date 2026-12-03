@@ -6,7 +6,7 @@ import "./App.css";
 // Backend URL. Override with VITE_API_BASE in frontend/.env.local for local testing.
 const API_BASE =
   import.meta.env.VITE_API_BASE ||
-  "https://chatbot-service-874596362722.northamerica-northeast1.run.app";
+  "https://rag-backend-874596362722.us-central1.run.app";
 
 const ACCEPTED_TYPES = ".pdf,.txt,.md";
 
